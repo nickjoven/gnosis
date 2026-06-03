@@ -70,6 +70,26 @@ class TestIngest(unittest.TestCase):
             map_one({"kind": "measurement", "subject": "s", "value": 1.0}), Sealed
         )
 
+    def test_cross_audit_clean_when_canonicalizer_correct(self):
+        # 13/19 and 26/38 reduce, dedup, and agree with their invariant.
+        _, errors = ingest(base_batch(), on_error=SILENT)
+        self.assertNotIn("cross_audit", [e.kind for e in errors])
+
+    def test_cross_audit_catches_buggy_canonicalizer(self):
+        from ingest import unreducing_map_one
+        batch = [
+            {"source": "a", "kind": "measurement", "subject": "omega_lambda", "value": 0.6847},
+            {"source": "b", "kind": "ratio", "subject": "omega_lambda", "encoding": {"fraction": [13, 19]}, "grounds": "omega_lambda"},
+            {"source": "c", "kind": "ratio", "subject": "omega_lambda", "encoding": {"fraction": [26, 38]}, "grounds": "omega_lambda"},
+        ]
+        # Correct mapper: no cross-audit failure (they dedup).
+        _, ok = ingest(batch, on_error=SILENT)
+        self.assertNotIn("cross_audit", [e.kind for e in ok])
+        # Buggy mapper: two distinct forms share one invariant -> caught.
+        store, bug = ingest(batch, mapper=unreducing_map_one, on_error=SILENT)
+        self.assertIn("cross_audit", [e.kind for e in bug])
+        self.assertEqual(len(store), 3)  # the bug left a second, bogus form
+
 
 if __name__ == "__main__":
     unittest.main()

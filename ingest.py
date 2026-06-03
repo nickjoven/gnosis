@@ -20,9 +20,11 @@ that canonicalizes, addresses, validates, and merges what they produce.
 Error taxonomy (mirrors DESIGN.md's conflict types):
   malformed  - couldn't parse
   form       - violates the schema/meter (e.g. denominator 0)
-  collision  - a CID already holds *different* content (canonicalizer/hash bug)
+  collision  - a CID already holds *different* content (form over-merge / hash bug)
   ungrounded - a derived claim whose grounds don't resolve (about nothing)
   conflict   - two claims assert different values for one canonical subject
+  cross_audit- canonical form and an independent invariant disagree on identity
+               (canonicalizer under-merge / too-weak invariant)
 """
 
 from __future__ import annotations
@@ -41,6 +43,7 @@ class Sealed:
     subject: str
     content: dict
     grounds: str | None
+    invariant: float | None = None  # computed independently of the form
 
 
 @dataclass(frozen=True)
@@ -71,7 +74,11 @@ def map_one(raw: dict):
         if kind == "ratio":
             f = _evaluate(raw["encoding"])  # ZeroDivisionError here -> form error
             content = {"kind": "ratio_claim", "subject": raw["subject"], "num": f.numerator, "den": f.denominator}
-            return Sealed(cid(content), raw["subject"], content, raw.get("grounds"))
+            # invariant: the value via division — an independent route from the
+            # gcd-reduction that produced the form. A correct canonicalizer makes
+            # the two agree; a bug makes them disagree (caught in the cross-audit).
+            inv = round(f.numerator / f.denominator, 12)
+            return Sealed(cid(content), raw["subject"], content, raw.get("grounds"), inv)
         return IngestError(src, "malformed", f"unknown kind {kind!r}")
     except ZeroDivisionError:
         return IngestError(src, "form", "denominator is zero")
@@ -83,18 +90,20 @@ def _default_surface(e: IngestError) -> None:
     print(f"  ! {e.kind:10} {e.source}: {e.detail}", file=sys.stderr)
 
 
-def ingest(raws, workers: int = 4, fail_fast: bool = False, on_error=_default_surface):
+def ingest(raws, workers: int = 4, fail_fast: bool = False, on_error=_default_surface, mapper=map_one):
     """Fan out the MAP across agents, surface errors immediately, then merge.
 
     Returns (store: {cid: content}, errors: [IngestError]). The store is the same
     regardless of order, duplicates, or shard split — the monoid property.
+    `mapper` is the per-item canonicalizer (swappable to demonstrate the
+    cross-audit catching a buggy one).
     """
     errors: list[IngestError] = []
     sealed: list[Sealed] = []
 
     # MAP — parallel, pure; surface each error the moment it lands.
     with ThreadPoolExecutor(max_workers=workers) as ex:
-        futs = [ex.submit(map_one, r) for r in raws]
+        futs = [ex.submit(mapper, r) for r in raws]
         for fut in as_completed(futs):
             res = fut.result()
             if isinstance(res, IngestError):
@@ -135,4 +144,36 @@ def ingest(raws, workers: int = 4, fail_fast: bool = False, on_error=_default_su
             errors.append(err)
             on_error(err)
 
+    # CROSS-AUDIT — form vs invariant must agree on identity. The invariant (the
+    # value, computed independently of the canonical form) must resolve to ONE
+    # form. Two distinct form-CIDs sharing an invariant means the form route
+    # failed to merge what the invariant route says is identical: a canonicalizer
+    # under-merge (or a too-weak invariant). This is verify_projection applied to
+    # the canonicalizer — and it catches what dedup-by-form alone cannot, because
+    # the two forms looked distinct. (The opposite — one form, two invariants — is
+    # a hash collision, already caught as `collision` in REDUCE.)
+    inv_to_forms: dict[float, set] = {}
+    for c, s in meta.items():
+        if s.invariant is not None:
+            inv_to_forms.setdefault(s.invariant, set()).add(c)
+    for inv, forms in inv_to_forms.items():
+        if len(forms) > 1:
+            err = IngestError(str(inv), "cross_audit", f"value resolves to {len(forms)} distinct canonical forms")
+            errors.append(err)
+            on_error(err)
+
     return store, errors
+
+
+def unreducing_map_one(raw: dict):
+    """A deliberately broken canonicalizer that forgets to reduce fractions.
+    Used to demonstrate the cross-audit catching what dedup-by-form misses: two
+    unreduced forms of one rational look distinct (no dedup), but share an
+    invariant (the value), so the cross-audit fires."""
+    if raw.get("kind") == "ratio" and "fraction" in raw.get("encoding", {}):
+        n, d = raw["encoding"]["fraction"]
+        if d == 0:
+            return IngestError(raw.get("source", repr(raw)), "form", "denominator is zero")
+        content = {"kind": "ratio_claim", "subject": raw["subject"], "num": n, "den": d}  # NOT reduced
+        return Sealed(cid(content), raw["subject"], content, raw.get("grounds"), round(n / d, 12))
+    return map_one(raw)
