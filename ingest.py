@@ -90,18 +90,12 @@ def _default_surface(e: IngestError) -> None:
     print(f"  ! {e.kind:10} {e.source}: {e.detail}", file=sys.stderr)
 
 
-def ingest(raws, workers: int = 4, fail_fast: bool = False, on_error=_default_surface, mapper=map_one):
-    """Fan out the MAP across agents, surface errors immediately, then merge.
-
-    Returns (store: {cid: content}, errors: [IngestError]). The store is the same
-    regardless of order, duplicates, or shard split — the monoid property.
-    `mapper` is the per-item canonicalizer (swappable to demonstrate the
-    cross-audit catching a buggy one).
-    """
+def map_shard(raws, workers: int = 4, fail_fast: bool = False, on_error=_default_surface, mapper=map_one):
+    """Parallel, pure MAP — parse / canonicalize / address. The fan-out unit:
+    no shared state, no global view, so it is freely shardable and containerizable.
+    Returns (sealed: [Sealed], errors: [IngestError])."""
     errors: list[IngestError] = []
     sealed: list[Sealed] = []
-
-    # MAP — parallel, pure; surface each error the moment it lands.
     with ThreadPoolExecutor(max_workers=workers) as ex:
         futs = [ex.submit(mapper, r) for r in raws]
         for fut in as_completed(futs):
@@ -112,9 +106,18 @@ def ingest(raws, workers: int = 4, fail_fast: bool = False, on_error=_default_su
                 if fail_fast:
                     for f in futs:
                         f.cancel()
-                    return {}, errors
+                    return sealed, errors
             else:
                 sealed.append(res)
+    return sealed, errors
+
+
+def reduce_and_audit(sealed, on_error=_default_surface):
+    """Global REDUCE (commutative union + collision) + AUDIT (grounding, conflict,
+    cross-audit). Must see the FULL union — a cross-shard conflict is invisible
+    per shard — so this is the coordinator step, run once on the merged sealed set.
+    Returns (store: {cid: content}, errors: [IngestError])."""
+    errors: list[IngestError] = []
 
     # REDUCE — commutative union by CID; collision = same address, different content.
     store: dict[str, dict] = {}
@@ -151,7 +154,7 @@ def ingest(raws, workers: int = 4, fail_fast: bool = False, on_error=_default_su
     # under-merge (or a too-weak invariant). This is verify_projection applied to
     # the canonicalizer — and it catches what dedup-by-form alone cannot, because
     # the two forms looked distinct. (The opposite — one form, two invariants — is
-    # a hash collision, already caught as `collision` in REDUCE.)
+    # a hash collision, already caught as `collision`.)
     inv_to_forms: dict[float, set] = {}
     for c, s in meta.items():
         if s.invariant is not None:
@@ -163,6 +166,26 @@ def ingest(raws, workers: int = 4, fail_fast: bool = False, on_error=_default_su
             on_error(err)
 
     return store, errors
+
+
+def ingest(raws, workers: int = 4, fail_fast: bool = False, on_error=_default_surface, mapper=map_one):
+    """Single-node ingest: MAP then REDUCE+AUDIT. Composes the two distributable
+    halves. The store is identical regardless of order, duplicates, or shard
+    split — the commutative-monoid property.
+
+    Returns (store: {cid: content}, errors: [IngestError]).
+    """
+    sealed, map_errors = map_shard(raws, workers, fail_fast, on_error, mapper)
+    if fail_fast and map_errors:
+        return {}, map_errors
+    store, audit_errors = reduce_and_audit(sealed, on_error)
+    return store, map_errors + audit_errors
+
+
+def map_shard_quiet(raws):
+    """Top-level, picklable shard worker for multiprocessing / containers: a
+    silent MAP over one shard. The unit a separate process or container runs."""
+    return map_shard(raws, workers=1, on_error=lambda e: None)
 
 
 def unreducing_map_one(raw: dict):

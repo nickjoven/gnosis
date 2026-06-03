@@ -75,6 +75,31 @@ class TestIngest(unittest.TestCase):
         _, errors = ingest(base_batch(), on_error=SILENT)
         self.assertNotIn("cross_audit", [e.kind for e in errors])
 
+    def test_map_reduce_split_matches_ingest(self):
+        from ingest import map_shard, reduce_and_audit
+        b = base_batch()
+        sealed, _ = map_shard(b, on_error=SILENT)
+        store_split, _ = reduce_and_audit(sealed, on_error=SILENT)
+        store_whole, _ = ingest(b, on_error=SILENT)
+        self.assertEqual(set(store_whole), set(store_split))
+
+    def test_cross_shard_conflict_only_visible_globally(self):
+        from ingest import map_shard, reduce_and_audit
+        shard_a = [
+            {"kind": "measurement", "subject": "x", "value": 0.5},
+            {"kind": "ratio", "subject": "x", "encoding": {"fraction": [1, 2]}, "grounds": "x"},
+        ]
+        shard_b = [
+            {"kind": "ratio", "subject": "x", "encoding": {"fraction": [1, 3]}, "grounds": "x"},
+        ]
+        sa, _ = map_shard(shard_a, on_error=SILENT)
+        sb, _ = map_shard(shard_b, on_error=SILENT)
+        _, ea = reduce_and_audit(sa, on_error=SILENT)
+        _, eb = reduce_and_audit(sb, on_error=SILENT)
+        self.assertNotIn("conflict", [e.kind for e in ea] + [e.kind for e in eb])
+        _, eg = reduce_and_audit(sa + sb, on_error=SILENT)  # union -> the conflict appears
+        self.assertIn("conflict", [e.kind for e in eg])
+
     def test_cross_audit_catches_buggy_canonicalizer(self):
         from ingest import unreducing_map_one
         batch = [
