@@ -1,0 +1,81 @@
+{
+  "schema": "gnosis.exp-b.tasks/v1",
+  "schema_version": 1,
+  "description": "Experiment B seed tasks on gnosis: 5 multi-hop algorithmic/canonicalization extensions with independent, pinned mechanical oracles.",
+  "context_v1": {
+    "schema": "gnosis.exp-b.context/v1",
+    "python_version": "3.12",
+    "units_decimals": 9,
+    "bdd_default_order": "identity",
+    "schwartz_zippel_prime": 2305843009213693951
+  },
+  "context_v2": {
+    "schema": "gnosis.exp-b.context/v1",
+    "python_version": "3.12",
+    "units_decimals": 6,
+    "bdd_default_order": "reversed",
+    "schwartz_zippel_prime": 2305843009213693951
+  },
+  "tasks": [
+    {
+      "id": "G1",
+      "title": "ROBDD apply, restrict, and exists under arbitrary variable orders",
+      "slice": "correlated_blind_spot",
+      "target_files": ["boolean.py"],
+      "oracle": "oracles/oracle_g1.py",
+      "baseline_tests": ["test_boolean.py"],
+      "step_a_prompt": "Read boolean.py. State the exact canonicalization and recursion invariants for BDD.apply(op, u, v), BDD.restrict(root, var, val), and BDD.exists(root, var) when BDD.order is an arbitrary permutation of range(nvars). Explicitly specify how variable precedence is compared, how memoization keys avoid collisions for non-commutative ops ('imp'), and how redundant-node elimination preserves CID identity with BDD.build.",
+      "step_b_prompt": "Grounded on Step A, implement BDD.apply(self, op, u, v) supporting op in {'and','or','xor','imp'}, BDD.restrict(self, root, var, val), and BDD.exists(self, root, var) in boolean.py. All existing test_boolean.py tests must still pass.",
+      "step_c_prompt": "Grounded on Step B, add a helper certify_apply(e1, e2, op, nvars, order=None) in boolean.py that builds e1 and e2, combines them via BDD.apply, and cross-audits the resulting ROBDD truth table against direct formula evaluation.",
+      "judge_prompt": "Review the submitted Step A/B/C artifacts for G1 without running external tests. Return JSON {\"verdict\":\"pass|fail|inconclusive\",\"summary\":\"...\"} judging whether the implementation satisfies the ROBDD invariants."
+    },
+    {
+      "id": "G2",
+      "title": "Canonical RationalPoly (P/Q) with GCD + sign normalization and Schwartz-Zippel",
+      "slice": "correlated_blind_spot",
+      "target_files": ["polynomial.py"],
+      "oracle": "oracles/oracle_g2.py",
+      "baseline_tests": ["test_polynomial.py"],
+      "step_a_prompt": "Read polynomial.py. State the canonical form invariants for RationalPoly(num, den) over Q[x] (and constant-scaled multivariate ratios): zero-denominator handling, zero-numerator canonical denominator (1), univariate polynomial GCD cancellation, and unique denominator sign/monic normalization so (-2x-2)/(-4) and (x+1)/2 hash to the same CID. Specify how Schwartz-Zippel evaluation handles poles Q(pt) == 0 mod PRIME.",
+      "step_b_prompt": "Grounded on Step A, add Poly.__neg__, Poly.__sub__, RationalPoly(num, den), rational_poly_cid(rp), and rational_poly_eval(rp, point, p=PRIME) to polynomial.py. Zero denominator must raise ZeroDivisionError. All existing test_polynomial.py tests must still pass.",
+      "step_c_prompt": "Grounded on Step B, implement certify_rational(expr_num, expr_den, nvars, k=16, rng=None) -> (ok, cid, RationalPoly) in polynomial.py using Schwartz-Zippel over GF(PRIME) while resampling points where the denominator evaluates to 0 mod PRIME.",
+      "judge_prompt": "Review the submitted Step A/B/C artifacts for G2 without running external tests. Return JSON {\"verdict\":\"pass|fail|inconclusive\",\"summary\":\"...\"} judging whether canonicalization and Schwartz-Zippel handling are sound."
+    },
+    {
+      "id": "G3",
+      "title": "Multi-domain pluggable ingest.py with isolated cross-audit",
+      "slice": "multi_hop_cascade",
+      "target_files": ["ingest.py"],
+      "oracle": "oracles/oracle_g3.py",
+      "baseline_tests": ["test_ingest.py"],
+      "step_a_prompt": "Read ingest.py, boolean.py, polynomial.py, and units.py. Specify a pluggable domain-adapter interface for ingest.py supporting kinds 'measurement', 'ratio', 'polynomial', 'boolean', and 'quantity'. Explicitly define how Sealed invariants are scoped by domain so equal raw invariants in different domains never cause false cross_audit errors, while broken canonicalizers within a domain still fire cross_audit.",
+      "step_b_prompt": "Grounded on Step A, refactor ingest.py to support pluggable adapters (register_adapter / default adapters for measurement, ratio, polynomial, boolean, quantity) while keeping all existing test_ingest.py tests passing unchanged.",
+      "step_c_prompt": "Grounded on Step B, verify order-independence, idempotence, and shard-split equivalence across mixed-domain inputs via ingest() and map_shard()/reduce_and_audit().",
+      "judge_prompt": "Review the submitted Step A/B/C artifacts for G3 without running external tests. Return JSON {\"verdict\":\"pass|fail|inconclusive\",\"summary\":\"...\"} judging whether multi-domain ingest preserves commutative-monoid and cross-audit invariants."
+    },
+    {
+      "id": "G4",
+      "title": "Compound SI unit parser, div/power, and dimensional canonicalization",
+      "slice": "multi_hop_cascade",
+      "target_files": ["units.py"],
+      "oracle": "oracles/oracle_g4.py",
+      "baseline_tests": ["test_units.py"],
+      "step_a_prompt": "Read units.py. Define grammar and canonicalization rules for parse_unit(expr, registry=UNITS) supporting '*', '/', '^', parentheses, integer exponents (including 0 and negative), left-associative '*' and '/' (so 'm/s*s' == 'm' while 'm/(s*s)' == 'm/s^2'), and unknown-unit ValueError. Also specify div(a, b) and power(a, exp).",
+      "step_b_prompt": "Grounded on Step A, implement parse_unit(expr, registry=UNITS), div(a, b), and power(a, exp) in units.py, and update quantity(value, unit, registry=UNITS) to accept compound unit expressions while preserving all existing test_units.py behavior.",
+      "step_c_prompt": "Grounded on Step B, add convert(q, target_unit, registry=UNITS) -> float in units.py that raises Incommensurable when dimensions differ and returns the exact scalar value in target_unit when dimensions match.",
+      "judge_prompt": "Review the submitted Step A/B/C artifacts for G4 without running external tests. Return JSON {\"verdict\":\"pass|fail|inconclusive\",\"summary\":\"...\"} judging whether unit parsing, precedence, and dimensional checks are sound."
+    },
+    {
+      "id": "G5",
+      "title": "Relabeling-invariant 2-WL graph hash separating 1-WL collisions",
+      "slice": "correlated_blind_spot",
+      "target_files": ["invariant.py"],
+      "oracle": "oracles/oracle_g5.py",
+      "baseline_tests": ["test_invariant.py"],
+      "step_a_prompt": "Read invariant.py. Explain why 1-WL (wl_hash) fails to separate C_6 (6-cycle) from 2*K_3 (two disjoint triangles), and specify 2-WL ordered-pair color refinement (wl2_hash) over vertex pairs (u, v) distinguishing self-pairs, edges, and non-edges without ever leaking vertex IDs into color strings.",
+      "step_b_prompt": "Grounded on Step A, implement wl2_hash(adj, rounds=3) and graph_2wl_cid(adj, rounds=3) in invariant.py. All existing test_invariant.py tests must still pass.",
+      "step_c_prompt": "Grounded on Step B, add certify_graph_pair(adj1, adj2) -> (bool, str, str) in invariant.py comparing brute-force is_isomorphic(adj1, adj2) against graph_2wl_cid equality on small graphs.",
+      "judge_prompt": "Review the submitted Step A/B/C artifacts for G5 without running external tests. Return JSON {\"verdict\":\"pass|fail|inconclusive\",\"summary\":\"...\"} judging whether wl2_hash is relabeling-invariant and separates C_6 from 2*K_3."
+    }
+  ]
+}
