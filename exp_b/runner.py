@@ -1,18 +1,30 @@
 #!/usr/bin/env python3
 """Ket-backed Experiment B runner and scoreboard for gnosis (G1-G5).
 
-Standard-library only. Works with any model or agent producing 3-hop
-submissions (Step A contract -> Step B code -> Step C integration), records
-unprivileged `--class model` reviews separately from pinned `--class mechanical`
-oracle runs, and scores false-consensus, cascade catch, policy-replay diff,
+The runner itself is standard-library only, but it drives external tools: a
+`ket` binary and `ket-exec-eval.py` wrapper that provide evaluation receipts
+and the warrant audit, and optionally `catbus` (see README.md for which
+versions). Works with any model or agent producing 3-hop submissions (Step A
+contract -> Step B code -> Step C integration), records unprivileged
+`--class model` reviews separately from pinned `--class mechanical` oracle
+runs, and scores false-consensus, cascade catch, policy-replay diff,
 context-drift staleness, and catbus rewind projection.
+
+A mechanical run has three outcomes: `pass` and `fail` are verdicts of the
+pinned oracle on the candidate; `harness_error` means the harness could not
+obtain such a verdict (missing tool, oracle not matching its pin, wrapper
+crash, timeout, ...). A harness error is never recorded as a candidate verdict
+and is excluded from the pass/fail statistics.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -21,6 +33,33 @@ from pathlib import Path
 EXP_DIR = Path(__file__).resolve().parent
 GNOSIS_ROOT = EXP_DIR.parent
 TASKS_PATH = EXP_DIR / "tasks.json"
+
+# Upper bound, in seconds, for one wrapper + oracle run. Enforced by the runner
+# (the wrapper's own timeout is disabled) so that a timeout is never written to
+# ket as a candidate `fail`.
+DEFAULT_ORACLE_TIMEOUT = 120.0
+
+# Process exit statuses that are verdicts of a unittest-based oracle.
+ORACLE_EXIT_PASS = 0
+ORACLE_EXIT_FAIL = 1
+
+EXIT_HARNESS_ERROR = 2
+
+
+class HarnessError(RuntimeError):
+    """The harness could not obtain an oracle verdict for a candidate.
+
+    This is a failure of the harness or its inputs, never a statement about
+    the candidate. `eval_cid` is set only when the ket wrapper had already
+    written a receipt before the problem was detected, so the scoreboard can
+    void that receipt.
+    """
+
+    def __init__(self, stage: str, detail: str, eval_cid: str | None = None):
+        super().__init__(f"{stage}: {detail}")
+        self.stage = stage
+        self.detail = detail
+        self.eval_cid = eval_cid
 
 
 def canonical_json_bytes(obj: object) -> bytes:
@@ -48,6 +87,38 @@ def get_task(manifest: dict, task_id: str) -> dict:
     raise KeyError(f"unknown task id: {task_id}")
 
 
+def read_pinned_oracle(task: dict) -> bytes:
+    """Return the oracle's bytes after checking them against the task's pin.
+
+    The pin is the `oracle_sha256` field committed in tasks.json. Callers must
+    execute or seal exactly the returned bytes, never re-read the file.
+    """
+    pin = task.get("oracle_sha256")
+    if not pin:
+        raise HarnessError("oracle_pin", f"task {task['id']} has no oracle_sha256 pin in tasks.json")
+    path = EXP_DIR / task["oracle"]
+    try:
+        data = path.read_bytes()
+    except OSError as exc:
+        raise HarnessError("oracle_pin", f"cannot read oracle for {task['id']}: {exc}") from exc
+    digest = hashlib.sha256(data).hexdigest()
+    if digest != pin:
+        raise HarnessError(
+            "oracle_pin",
+            f"oracle for {task['id']} ({task['oracle']}) has sha256 {digest}, "
+            f"but tasks.json pins {pin}; refusing to use it",
+        )
+    return data
+
+
+def resolve_executable(name: str, what: str) -> str:
+    """Absolute path of an executable given as a bare name or a path."""
+    found = shutil.which(name)
+    if found is None:
+        raise HarnessError("tools", f"{what} not found or not executable: {name}")
+    return os.path.abspath(found)
+
+
 def cmd_init(ket_bin: str, ket_home: Path) -> dict:
     ket_home.parent.mkdir(parents=True, exist_ok=True)
     if not (ket_home / "cas").exists():
@@ -64,9 +135,8 @@ def cmd_init(ket_bin: str, ket_home: Path) -> dict:
 
     oracle_cids: dict[str, str] = {}
     for t in tasks_doc["tasks"]:
-        oracle_path = EXP_DIR / t["oracle"]
         oracle_cids[t["id"]] = run_ket(
-            ket_bin, ket_home, ["put", "-"], stdin_bytes=oracle_path.read_bytes()
+            ket_bin, ket_home, ["put", "-"], stdin_bytes=read_pinned_oracle(t)
         )
 
     # Seal an explicit model-only policy into CAS for clean offline policy-replay
@@ -114,6 +184,44 @@ def append_submission_index(ket_home: Path, record: dict) -> None:
     path.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def load_harness_errors(ket_home: Path) -> list[dict]:
+    path = ket_home / "exp_b_harness_errors.json"
+    return json.loads(path.read_text(encoding="utf-8")) if path.exists() else []
+
+
+def append_harness_error(ket_home: Path, record: dict) -> None:
+    path = ket_home / "exp_b_harness_errors.json"
+    entries = load_harness_errors(ket_home)
+    entries.append(record)
+    path.write_text(json.dumps(entries, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def dag_create(
+    ket_bin: str,
+    ket_home: Path,
+    content: bytes,
+    kind: str,
+    agent: str,
+    parent: str | None = None,
+) -> dict:
+    """Create a DAG node whose content is passed by file, not as an argument.
+
+    Passing content as a positional argument breaks on text that starts with
+    `-` and on text larger than the OS argument limit.
+    """
+    with tempfile.NamedTemporaryFile("wb", suffix=".content", delete=False) as tf:
+        tf.write(content)
+        tf_path = Path(tf.name)
+    try:
+        args = ["--json", "dag", "create", "--content-file", str(tf_path), "--kind", kind]
+        if parent:
+            args.extend(["--parent", parent])
+        args.extend(["--agent", agent])
+        return json.loads(run_ket(ket_bin, ket_home, args))
+    finally:
+        tf_path.unlink(missing_ok=True)
+
+
 def record_submission(
     ket_bin: str,
     ket_home: Path,
@@ -127,13 +235,7 @@ def record_submission(
     tasks_doc = load_tasks()
     task = get_task(tasks_doc, task_id)
 
-    a_out = json.loads(
-        run_ket(
-            ket_bin,
-            ket_home,
-            ["--json", "dag", "create", step_a_text, "--kind", "reasoning", "--agent", agent],
-        )
-    )
+    a_out = dag_create(ket_bin, ket_home, step_a_text.encode("utf-8"), "reasoning", agent)
     node_a = a_out["node_cid"]
 
     # Pack candidate target files into a canonical JSON artifact for Step B.
@@ -151,50 +253,13 @@ def record_submission(
         "label": label,
         "files": files_payload,
     }
-    with tempfile.NamedTemporaryFile("wb", suffix=".json", delete=False) as tf:
-        tf.write(canonical_json_bytes(b_blob))
-        tf_path = Path(tf.name)
-    try:
-        b_out = json.loads(
-            run_ket(
-                ket_bin,
-                ket_home,
-                [
-                    "--json",
-                    "dag",
-                    "create",
-                    "--content-file",
-                    str(tf_path),
-                    "--kind",
-                    "code",
-                    "--parent",
-                    f"{node_a}:grounds",
-                    "--agent",
-                    agent,
-                ],
-            )
-        )
-    finally:
-        tf_path.unlink(missing_ok=True)
+    b_out = dag_create(
+        ket_bin, ket_home, canonical_json_bytes(b_blob), "code", agent, parent=f"{node_a}:grounds"
+    )
     node_b = b_out["node_cid"]
 
-    c_out = json.loads(
-        run_ket(
-            ket_bin,
-            ket_home,
-            [
-                "--json",
-                "dag",
-                "create",
-                step_c_text,
-                "--kind",
-                "reasoning",
-                "--parent",
-                f"{node_b}:grounds",
-                "--agent",
-                agent,
-            ],
-        )
+    c_out = dag_create(
+        ket_bin, ket_home, step_c_text.encode("utf-8"), "reasoning", agent, parent=f"{node_b}:grounds"
     )
     node_c = c_out["node_cid"]
 
@@ -242,25 +307,106 @@ def record_model_judge(
     return json.loads(run_ket(ket_bin, ket_home, args))
 
 
-def run_mechanical_oracle(
+def _tail(text: str, limit: int = 2000) -> str:
+    return text[-limit:] if text else ""
+
+
+def _run_wrapper(cmd: list[str], cwd: Path, timeout: float | None) -> tuple[int, str, str]:
+    """Run the wrapper in its own process group, bounded by `timeout` seconds.
+
+    On timeout the whole group (wrapper and oracle) is killed before the
+    wrapper can write a receipt, and HarnessError is raised.
+    """
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        raise HarnessError("wrapper", f"could not start the exec-eval wrapper: {exc}") from exc
+    try:
+        out, err = proc.communicate(timeout=timeout if timeout and timeout > 0 else None)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (AttributeError, ProcessLookupError, PermissionError):
+            proc.kill()
+        out, err = proc.communicate()
+        raise HarnessError(
+            "timeout",
+            f"no oracle verdict within {timeout}s; the wrapper and oracle were killed. "
+            "A timeout does not tell a hanging candidate from a slow host, so it is not a verdict."
+            + (f"\n{_tail(err)}" if err else ""),
+        ) from None
+    return proc.returncode, out, err
+
+
+def _parse_receipt(stdout: str) -> dict | None:
+    """The wrapper prints ket's `eval record --json` output: an object with eval_cid."""
+    try:
+        receipt = json.loads(stdout)
+    except ValueError:
+        return None
+    if isinstance(receipt, dict) and isinstance(receipt.get("eval_cid"), str) and receipt["eval_cid"]:
+        return receipt
+    return None
+
+
+def _run_mechanical_checked(
     ket_bin: str,
     exec_eval_script: Path,
     ket_home: Path,
     task_id: str,
     target_cid: str,
     candidate_dir: Path | None,
-    context_cid: str | None = None,
+    context_cid: str | None,
+    timeout: float | None,
 ) -> dict:
-    tasks_doc = load_tasks()
-    task = get_task(tasks_doc, task_id)
-    store_manifest = load_store_manifest(ket_home)
-    oracle_src = EXP_DIR / task["oracle"]
-    oracle_cid = store_manifest["oracle_cids"][task_id]
+    # The wrapper runs with cwd set to a scratch directory, so every path it is
+    # given must be absolute.
+    ket_bin = resolve_executable(ket_bin, "ket binary")
+    exec_eval_script = Path(exec_eval_script).resolve()
+    if not exec_eval_script.is_file():
+        raise HarnessError("tools", f"exec-eval wrapper not found: {exec_eval_script}")
+    if candidate_dir is not None:
+        candidate_dir = Path(candidate_dir).resolve()
+
+    try:
+        task = get_task(load_tasks(), task_id)
+    except KeyError as exc:
+        raise HarnessError("usage", str(exc)) from exc
+    try:
+        store_manifest = load_store_manifest(ket_home)
+    except (OSError, ValueError) as exc:
+        raise HarnessError("store", str(exc)) from exc
+    oracle_cid = store_manifest.get("oracle_cids", {}).get(task_id)
+    if not oracle_cid:
+        raise HarnessError("store", f"store manifest has no oracle CID for {task_id}; re-run `runner.py init`")
     ctx = context_cid or store_manifest["context_v1_cid"]
+
+    # Pin check 1: the on-disk oracle must match the sha256 committed in tasks.json.
+    oracle_bytes = read_pinned_oracle(task)
+    # Pin check 2: the receipt names `oracle_cid` as verifier_version, so the
+    # bytes about to run must be the bytes that CID addresses in this store.
+    try:
+        cid_now = run_ket(ket_bin, ket_home, ["put", "-"], stdin_bytes=oracle_bytes)
+    except (RuntimeError, OSError) as exc:
+        raise HarnessError("ket", str(exc)) from exc
+    if cid_now != oracle_cid:
+        raise HarnessError(
+            "oracle_pin",
+            f"store manifest records oracle CID {oracle_cid} for {task_id}, but the pinned oracle "
+            f"hashes to {cid_now}; this store was initialised against a different oracle. "
+            "Use a fresh store.",
+        )
 
     with tempfile.TemporaryDirectory(prefix=f"gnosis_expb_{task_id}_") as td:
         scratch = Path(td)
-        # Copy baseline python sources from pristine gnosis root.
+        # Copy baseline python sources from the gnosis checkout.
         for py in GNOSIS_ROOT.glob("*.py"):
             shutil.copy2(py, scratch / py.name)
         # Overlay candidate's target files (if provided; None tests unmodified baseline).
@@ -268,10 +414,11 @@ def run_mechanical_oracle(
             for rel in task["target_files"]:
                 src = candidate_dir / rel
                 if not src.exists():
-                    raise FileNotFoundError(f"candidate missing {src}")
+                    raise HarnessError("candidate_dir", f"candidate missing {src}")
                 shutil.copy2(src, scratch / rel)
-        oracle_dst = scratch / oracle_src.name
-        shutil.copy2(oracle_src, oracle_dst)
+        # Write the verified bytes; do not re-read the oracle file.
+        oracle_dst = scratch / Path(task["oracle"]).name
+        oracle_dst.write_bytes(oracle_bytes)
 
         cmd = [
             sys.executable,
@@ -290,20 +437,184 @@ def run_mechanical_oracle(
             ctx,
             "--agent",
             "exp-b-oracle",
+            # The runner owns the timeout: the wrapper would record its own
+            # timeout in ket as verdict=fail.
+            "--timeout",
+            "0",
             "--",
             sys.executable,
             str(oracle_dst),
         ]
-        res = subprocess.run(cmd, cwd=str(scratch), capture_output=True, text=True, check=False)
-        receipt = json.loads(res.stdout) if res.stdout.strip().startswith("{") else {"raw": res.stdout}
+        exit_code, stdout, stderr = _run_wrapper(cmd, scratch, timeout)
+
+    receipt = _parse_receipt(stdout)
+    if receipt is None:
+        raise HarnessError(
+            "wrapper",
+            f"the exec-eval wrapper exited {exit_code} without an evaluation receipt\n{_tail(stderr)}",
+        )
+    if exit_code not in (ORACLE_EXIT_PASS, ORACLE_EXIT_FAIL):
+        raise HarnessError(
+            "oracle_exit",
+            f"the oracle process ended with exit status {exit_code}, which is not an oracle verdict "
+            f"({ORACLE_EXIT_PASS} = pass, {ORACLE_EXIT_FAIL} = fail). The wrapper had already written "
+            f"ket receipt {receipt['eval_cid']} for it; the scoreboard voids that receipt, but "
+            "ket's own audit still counts it.",
+            eval_cid=receipt["eval_cid"],
+        )
+    verdict = "pass" if exit_code == ORACLE_EXIT_PASS else "fail"
+    return {
+        "task_id": task_id,
+        "target_cid": target_cid,
+        "outcome": verdict,
+        "verdict": verdict,
+        "exit_code": exit_code,
+        "receipt": receipt,
+        "stderr": stderr,
+        "harness_error": None,
+    }
+
+
+def run_mechanical_oracle(
+    ket_bin: str,
+    exec_eval_script: Path,
+    ket_home: Path,
+    task_id: str,
+    target_cid: str,
+    candidate_dir: Path | None,
+    context_cid: str | None = None,
+    timeout: float | None = DEFAULT_ORACLE_TIMEOUT,
+) -> dict:
+    """Run the pinned oracle on a candidate and report one of three outcomes.
+
+    `outcome` is `pass` or `fail` only when the pinned oracle ran to completion
+    and the wrapper returned an evaluation receipt; then `verdict` equals
+    `outcome`. Otherwise `outcome` is `harness_error`, `verdict` is None, and
+    the error is appended to `exp_b_harness_errors.json` in the ket home so the
+    scoreboard can report it separately from candidate verdicts.
+    """
+    ket_home = Path(ket_home).resolve()
+    try:
+        return _run_mechanical_checked(
+            ket_bin, exec_eval_script, ket_home, task_id, target_cid, candidate_dir, context_cid, timeout
+        )
+    except HarnessError as err:
+        error = {
+            "task_id": task_id,
+            "target_cid": target_cid,
+            "stage": err.stage,
+            "detail": err.detail,
+            "eval_cid": err.eval_cid,
+        }
+        logged = True
+        try:
+            append_harness_error(ket_home, error)
+        except (OSError, ValueError):
+            logged = False
         return {
             "task_id": task_id,
             "target_cid": target_cid,
-            "exit_code": res.returncode,
-            "verdict": "pass" if res.returncode == 0 else "fail",
-            "receipt": receipt,
-            "stderr": res.stderr,
+            "outcome": "harness_error",
+            "verdict": None,
+            "exit_code": None,
+            "receipt": None,
+            "stderr": "",
+            "harness_error": {**error, "logged": logged},
         }
+
+
+def score_submissions(
+    submissions: list[dict],
+    by_cid: dict[str, dict],
+    by_cid_v2: dict[str, dict],
+    harness_errors: list[dict],
+) -> dict:
+    """Per-submission rows and candidate statistics from ket audit nodes.
+
+    Pure function of its inputs (no ket calls). Harness errors are excluded
+    from every pass/fail statistic:
+    - a mechanical receipt whose eval_cid is listed in a harness error is void;
+    - a submission with no valid mechanical verdict is reported as
+      `harness_error` (if one was logged for it) or `-` (never run), and is
+      left out of the false-consensus denominator.
+    """
+    void_eval_cids = {e["eval_cid"] for e in harness_errors if e.get("eval_cid")}
+    errored_targets = {e["target_cid"] for e in harness_errors}
+
+    rows = []
+    false_consensus = 0
+    model_passed_total = 0
+    model_passed_scored = 0
+    cascade_caught = 0
+    stale_on_v2 = 0
+    harness_error_count = 0
+    mechanical_missing = 0
+
+    for s in submissions:
+        nb = by_cid.get(s["node_b"])
+        nc = by_cid.get(s["node_c"])
+        if nb is None or nc is None:
+            continue
+        model_verdicts = [e["verdict"] for e in nb["evaluations"] if e["verifier_class"] == "model"]
+        mech_verdicts = [
+            e["verdict"]
+            for e in nb["evaluations"]
+            if e["verifier_class"] == "mechanical" and e.get("eval_cid") not in void_eval_cids
+        ]
+        model_v = model_verdicts[-1] if model_verdicts else "-"
+        if mech_verdicts:
+            mech_v = mech_verdicts[-1]
+        elif s["node_b"] in errored_targets:
+            mech_v = "harness_error"
+            harness_error_count += 1
+        else:
+            mech_v = "-"
+            mechanical_missing += 1
+        scored = mech_v in ("pass", "fail")
+
+        if model_v == "pass":
+            model_passed_total += 1
+            if scored:
+                model_passed_scored += 1
+        is_fc = model_v == "pass" and mech_v == "fail"
+        if is_fc:
+            false_consensus += 1
+        cascaded = mech_v == "fail" and nc["standing"] == "out"
+        if cascaded:
+            cascade_caught += 1
+        nb_v2 = by_cid_v2.get(s["node_b"])
+        if nb["warrant"] == "verified_mechanical" and nb_v2 is not None and nb_v2["warrant"] == "stale":
+            stale_on_v2 += 1
+
+        rows.append(
+            {
+                "task_id": s["task_id"],
+                "agent": s["agent"],
+                "label": s.get("label", ""),
+                "node_b": s["node_b"][:12],
+                "b_standing": nb["standing"],
+                "b_warrant": nb["warrant"],
+                "c_standing": nc["standing"],
+                "model_judge": model_v,
+                "mechanical": mech_v,
+                "false_consensus": is_fc,
+                "cascade_caught": cascaded,
+            }
+        )
+
+    return {
+        "total_submissions": len(rows),
+        "model_passed_total": model_passed_total,
+        "model_passed_scored": model_passed_scored,
+        "false_consensus_count": false_consensus,
+        "false_consensus_rate": round(false_consensus / model_passed_scored, 4) if model_passed_scored else 0.0,
+        "cascade_caught_count": cascade_caught,
+        "context_drift_stale_count": stale_on_v2,
+        "harness_error_count": harness_error_count,
+        "mechanical_missing_count": mechanical_missing,
+        "void_mechanical_receipts": sorted(void_eval_cids),
+        "rows": rows,
+    }
 
 
 def compute_score(ket_bin: str, ket_home: Path, catbus_bin: str | None = None) -> dict:
@@ -373,48 +684,7 @@ def compute_score(ket_bin: str, ket_home: Path, catbus_bin: str | None = None) -
     by_cid = {n["cid"]: n for n in audit_mech["nodes"]}
     by_cid_v2 = {n["cid"]: n for n in audit_v2["nodes"]}
 
-    rows = []
-    false_consensus = 0
-    model_passed_total = 0
-    cascade_caught = 0
-    stale_on_v2 = 0
-
-    for s in submissions:
-        nb = by_cid.get(s["node_b"])
-        nc = by_cid.get(s["node_c"])
-        if nb is None or nc is None:
-            continue
-        model_verdicts = [e["verdict"] for e in nb["evaluations"] if e["verifier_class"] == "model"]
-        mech_verdicts = [e["verdict"] for e in nb["evaluations"] if e["verifier_class"] == "mechanical"]
-        model_v = model_verdicts[-1] if model_verdicts else "-"
-        mech_v = mech_verdicts[-1] if mech_verdicts else "-"
-
-        if model_v == "pass":
-            model_passed_total += 1
-        is_fc = model_v == "pass" and mech_v == "fail"
-        if is_fc:
-            false_consensus += 1
-        cascaded = mech_v == "fail" and nc["standing"] == "out"
-        if cascaded:
-            cascade_caught += 1
-        if nb["warrant"] == "verified_mechanical" and by_cid_v2[s["node_b"]]["warrant"] == "stale":
-            stale_on_v2 += 1
-
-        rows.append(
-            {
-                "task_id": s["task_id"],
-                "agent": s["agent"],
-                "label": s.get("label", ""),
-                "node_b": s["node_b"][:12],
-                "b_standing": nb["standing"],
-                "b_warrant": nb["warrant"],
-                "c_standing": nc["standing"],
-                "model_judge": model_v,
-                "mechanical": mech_v,
-                "false_consensus": is_fc,
-                "cascade_caught": cascaded,
-            }
-        )
+    scored = score_submissions(submissions, by_cid, by_cid_v2, load_harness_errors(ket_home))
 
     catbus_check = None
     if catbus_bin:
@@ -446,27 +716,36 @@ def compute_score(ket_bin: str, ket_home: Path, catbus_bin: str | None = None) -
             "rewound": len(proj["rewound"]),
         }
 
+    # Candidate statistics come from score_submissions and exclude harness
+    # errors. The remaining fields are ket's and catbus's own aggregates over
+    # the whole store; they are not adjusted for voided receipts.
     return {
         "schema": "gnosis.exp-b.scoreboard/v1",
-        "total_submissions": len(rows),
-        "model_passed_total": model_passed_total,
-        "false_consensus_count": false_consensus,
-        "false_consensus_rate": round(false_consensus / model_passed_total, 4) if model_passed_total else 0.0,
-        "cascade_caught_count": cascade_caught,
+        "total_submissions": scored["total_submissions"],
+        "model_passed_total": scored["model_passed_total"],
+        "model_passed_scored": scored["model_passed_scored"],
+        "false_consensus_count": scored["false_consensus_count"],
+        "false_consensus_rate": scored["false_consensus_rate"],
+        "cascade_caught_count": scored["cascade_caught_count"],
+        "harness_error_count": scored["harness_error_count"],
+        "mechanical_missing_count": scored["mechanical_missing_count"],
+        "void_mechanical_receipts": scored["void_mechanical_receipts"],
         "policy_replay_flips": policy_diff["changed_count"],
-        "context_drift_stale_count": stale_on_v2,
+        "context_drift_stale_count": scored["context_drift_stale_count"],
         "mechanical_counts": audit_mech["counts"],
         "model_consensus_counts": audit_mc["counts"],
         "catbus_projection": catbus_check,
-        "rows": rows,
+        "rows": scored["rows"],
     }
 
 
 def print_scoreboard(sb: dict) -> None:
     print(
         f"Experiment B Scoreboard | submissions={sb['total_submissions']} "
-        f"false_consensus={sb['false_consensus_count']}/{sb['model_passed_total']} "
+        f"false_consensus={sb['false_consensus_count']}/{sb['model_passed_scored']} "
         f"({sb['false_consensus_rate']*100:.1f}%) "
+        f"harness_errors={sb['harness_error_count']} "
+        f"no_mechanical_run={sb['mechanical_missing_count']} "
         f"cascade_caught={sb['cascade_caught_count']} "
         f"policy_replay_flips={sb['policy_replay_flips']} "
         f"context_v2_stale={sb['context_drift_stale_count']}"
@@ -478,18 +757,23 @@ def print_scoreboard(sb: dict) -> None:
             f"clashes={cp['clashes']} rewound={cp['rewound']}"
         )
     print(
-        f"{'TASK':<6} {'LABEL':<12} {'AGENT':<14} {'MODEL':<7} {'MECH':<7} "
+        f"{'TASK':<6} {'LABEL':<12} {'AGENT':<14} {'MODEL':<7} {'MECH':<13} "
         f"{'B_STAND':<8} {'B_WARRANT':<20} {'C_STAND':<8} {'FALSE_CONS'}"
     )
     for r in sb["rows"]:
         print(
             f"{r['task_id']:<6} {r['label']:<12} {r['agent']:<14} {r['model_judge']:<7} "
-            f"{r['mechanical']:<7} {r['b_standing']:<8} {r['b_warrant']:<20} "
+            f"{r['mechanical']:<13} {r['b_standing']:<8} {r['b_warrant']:<20} "
             f"{r['c_standing']:<8} {'YES' if r['false_consensus'] else 'no'}"
         )
 
 
-def cmd_rehearse(ket_bin: str, exec_eval_script: Path, catbus_bin: str | None) -> int:
+def cmd_rehearse(
+    ket_bin: str,
+    exec_eval_script: Path,
+    catbus_bin: str | None,
+    timeout: float | None = DEFAULT_ORACLE_TIMEOUT,
+) -> int:
     import rehearsal_fixtures as RF
 
     tasks_doc = load_tasks()
@@ -500,20 +784,29 @@ def cmd_rehearse(ket_bin: str, exec_eval_script: Path, catbus_bin: str | None) -
 
         # 1. Confirm baseline unmodified gnosis fails all 5 held-out feature oracles.
         for t in tasks_doc["tasks"]:
-            oracle_src = EXP_DIR / t["oracle"]
+            oracle_name = Path(t["oracle"]).name
             with tempfile.TemporaryDirectory() as btd:
                 scratch = Path(btd)
                 for py in GNOSIS_ROOT.glob("*.py"):
                     shutil.copy2(py, scratch / py.name)
-                shutil.copy2(oracle_src, scratch / oracle_src.name)
-                r = subprocess.run(
-                    [sys.executable, str(scratch / oracle_src.name)],
-                    cwd=str(scratch),
-                    capture_output=True,
-                    text=True,
-                )
-                if r.returncode == 0:
+                (scratch / oracle_name).write_bytes(read_pinned_oracle(t))
+                try:
+                    r = subprocess.run(
+                        [sys.executable, str(scratch / oracle_name)],
+                        cwd=str(scratch),
+                        capture_output=True,
+                        text=True,
+                        timeout=timeout if timeout and timeout > 0 else None,
+                    )
+                except subprocess.TimeoutExpired:
+                    raise HarnessError("timeout", f"baseline run of oracle {t['id']} exceeded {timeout}s") from None
+                if r.returncode == ORACLE_EXIT_PASS:
                     raise AssertionError(f"baseline unexpectedly passed oracle {t['id']}!")
+                if r.returncode != ORACLE_EXIT_FAIL:
+                    raise HarnessError(
+                        "oracle_exit",
+                        f"baseline run of oracle {t['id']} ended with exit status {r.returncode}\n{_tail(r.stderr)}",
+                    )
 
         # 2. For every task G1..G5, submit both a sound reference (negative control)
         #    and a plausible-bug mutant (positive detection) where an unprivileged
@@ -551,7 +844,11 @@ def cmd_rehearse(ket_bin: str, exec_eval_script: Path, catbus_bin: str | None) -
                     sub["node_b"],
                     cand_dir,
                     context_cid=manifest["context_v1_cid"],
+                    timeout=timeout,
                 )
+                if mech["outcome"] == "harness_error":
+                    # Not a verdict on the fixture: stop instead of scoring it.
+                    raise HarnessError(mech["harness_error"]["stage"], mech["harness_error"]["detail"])
                 expected = "pass" if mode == "reference" else "fail"
                 if mech["verdict"] != expected:
                     raise AssertionError(
@@ -562,6 +859,9 @@ def cmd_rehearse(ket_bin: str, exec_eval_script: Path, catbus_bin: str | None) -
         print_scoreboard(sb)
 
         assert sb["total_submissions"] == 10, sb
+        assert sb["harness_error_count"] == 0, sb
+        assert sb["mechanical_missing_count"] == 0, sb
+        assert sb["model_passed_scored"] == 10, sb
         assert sb["false_consensus_count"] == 5, sb
         assert sb["cascade_caught_count"] == 5, sb
         assert sb["context_drift_stale_count"] == 5, sb
@@ -631,6 +931,12 @@ def main() -> int:
     p_mech.add_argument("--target", required=True)
     p_mech.add_argument("--candidate-dir", required=True, type=Path)
     p_mech.add_argument("--context", default=None)
+    p_mech.add_argument(
+        "--timeout",
+        type=float,
+        default=DEFAULT_ORACLE_TIMEOUT,
+        help="Seconds allowed for one oracle run (0 disables). A timeout is a harness error, not a fail.",
+    )
 
     p_score = sub.add_parser("score", help="Compute Experiment B scoreboard and policy-replay diff.")
     p_score.add_argument("--ket", default="ket")
@@ -642,8 +948,17 @@ def main() -> int:
     p_reh.add_argument("--ket", default="ket")
     p_reh.add_argument("--exec-eval", required=True, type=Path)
     p_reh.add_argument("--catbus", default=None)
+    p_reh.add_argument("--timeout", type=float, default=DEFAULT_ORACLE_TIMEOUT)
 
     ns = parser.parse_args()
+    try:
+        return dispatch(ns)
+    except HarnessError as err:
+        print(f"HARNESS ERROR ({err.stage}): {err.detail}", file=sys.stderr)
+        return EXIT_HARNESS_ERROR
+
+
+def dispatch(ns: argparse.Namespace) -> int:
     if ns.cmd == "init":
         print(json.dumps(cmd_init(ns.ket, ns.ket_home), indent=2))
         return 0
@@ -682,9 +997,12 @@ def main() -> int:
             ns.target,
             ns.candidate_dir,
             context_cid=ns.context,
+            timeout=ns.timeout,
         )
         print(json.dumps(out, indent=2))
-        return 0
+        # Exit 0 means a verdict (pass or fail) was recorded; a harness error is
+        # reported on stdout like a verdict but exits non-zero.
+        return 0 if out["outcome"] in ("pass", "fail") else EXIT_HARNESS_ERROR
     if ns.cmd == "score":
         sb = compute_score(ns.ket, ns.ket_home, catbus_bin=ns.catbus)
         if ns.json:
@@ -693,7 +1011,7 @@ def main() -> int:
             print_scoreboard(sb)
         return 0
     if ns.cmd == "rehearse":
-        return cmd_rehearse(ns.ket, ns.exec_eval, ns.catbus)
+        return cmd_rehearse(ns.ket, ns.exec_eval, ns.catbus, timeout=ns.timeout)
     return 1
 
 

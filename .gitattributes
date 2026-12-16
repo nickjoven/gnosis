@@ -1,0 +1,3 @@
+# Oracle files are pinned by sha256 in exp_b/tasks.json: keep their bytes
+# identical on every checkout.
+exp_b/oracles/*.py text eol=lf
