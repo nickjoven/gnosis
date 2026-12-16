@@ -111,6 +111,54 @@ def read_pinned_oracle(task: dict) -> bytes:
     return data
 
 
+SUBMISSION_SCHEMA = "gnosis.exp-b.submission/v1"
+
+
+def check_tasks_sealed(ket_bin: str, ket_home: Path, tasks_doc: dict, store_manifest: dict) -> None:
+    """Refuse to use a store that was initialised with a different tasks.json."""
+    try:
+        cid_now = run_ket(ket_bin, ket_home, ["put", "-"], stdin_bytes=canonical_json_bytes(tasks_doc))
+    except (RuntimeError, OSError) as exc:
+        raise HarnessError("ket", str(exc)) from exc
+    if cid_now != store_manifest.get("tasks_cid"):
+        raise HarnessError(
+            "store",
+            f"tasks.json hashes to {cid_now}, but this store was initialised with task manifest "
+            f"{store_manifest.get('tasks_cid')}; tasks.json changed after `init`. Use a fresh store.",
+        )
+
+
+def load_sealed_submission(ket_bin: str, ket_home: Path, target_cid: str, task: dict) -> dict[str, str]:
+    """Return the target files sealed in submission node `target_cid`.
+
+    The node must be a Step B node written by `record-submission` for this
+    task. The returned text is what the judge was given and what the receipt
+    will describe, so it is also what the oracle must run.
+    """
+    try:
+        node = json.loads(run_ket(ket_bin, ket_home, ["--json", "dag", "show", target_cid]))
+        payload = json.loads(run_ket(ket_bin, ket_home, ["get", node["output_cid"]]))
+    except (RuntimeError, OSError, ValueError, KeyError, TypeError) as exc:
+        raise HarnessError("target", f"cannot read submission node {target_cid}: {exc}") from exc
+    if not isinstance(payload, dict) or payload.get("schema") != SUBMISSION_SCHEMA:
+        raise HarnessError(
+            "target", f"{target_cid} is not a Step B submission node ({SUBMISSION_SCHEMA}); nothing was run"
+        )
+    if payload.get("task_id") != task["id"]:
+        raise HarnessError(
+            "target",
+            f"{target_cid} is a submission for task {payload.get('task_id')}, not {task['id']}; nothing was run",
+        )
+    files = payload.get("files")
+    if not isinstance(files, dict) or any(not isinstance(files.get(rel), str) for rel in task["target_files"]):
+        raise HarnessError("target", f"submission {target_cid} does not hold the target files of {task['id']}")
+    return {rel: files[rel] for rel in task["target_files"]}
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def resolve_executable(name: str, what: str) -> str:
     """Absolute path of an executable given as a bare name or a path."""
     found = shutil.which(name)
@@ -234,6 +282,7 @@ def record_submission(
 ) -> dict:
     tasks_doc = load_tasks()
     task = get_task(tasks_doc, task_id)
+    check_tasks_sealed(ket_bin, ket_home, tasks_doc, load_store_manifest(ket_home))
 
     a_out = dag_create(ket_bin, ket_home, step_a_text.encode("utf-8"), "reasoning", agent)
     node_a = a_out["node_cid"]
@@ -375,14 +424,16 @@ def _run_mechanical_checked(
     if candidate_dir is not None:
         candidate_dir = Path(candidate_dir).resolve()
 
+    tasks_doc = load_tasks()
     try:
-        task = get_task(load_tasks(), task_id)
+        task = get_task(tasks_doc, task_id)
     except KeyError as exc:
         raise HarnessError("usage", str(exc)) from exc
     try:
         store_manifest = load_store_manifest(ket_home)
     except (OSError, ValueError) as exc:
         raise HarnessError("store", str(exc)) from exc
+    check_tasks_sealed(ket_bin, ket_home, tasks_doc, store_manifest)
     oracle_cid = store_manifest.get("oracle_cids", {}).get(task_id)
     if not oracle_cid:
         raise HarnessError("store", f"store manifest has no oracle CID for {task_id}; re-run `runner.py init`")
@@ -404,18 +455,33 @@ def _run_mechanical_checked(
             "Use a fresh store.",
         )
 
+    # The receipt is written against `target_cid`, so the files the oracle runs
+    # must be the files sealed in that submission. They are read back from the
+    # store; the candidate directory is only cross-checked against them.
+    sealed_files = load_sealed_submission(ket_bin, ket_home, target_cid, task)
+    if candidate_dir is not None:
+        for rel, sealed_text in sealed_files.items():
+            src = candidate_dir / rel
+            try:
+                on_disk = src.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise HarnessError("candidate_dir", f"cannot read candidate file {src}: {exc}") from exc
+            if on_disk != sealed_text:
+                raise HarnessError(
+                    "candidate_mismatch",
+                    f"{rel} in the candidate directory (sha256 {_sha256_text(on_disk)}) is not the content "
+                    f"sealed in submission {target_cid} (sha256 {_sha256_text(sealed_text)}); the directory "
+                    "belongs to another submission or changed after `record-submission`. Nothing was run.",
+                )
+
     with tempfile.TemporaryDirectory(prefix=f"gnosis_expb_{task_id}_") as td:
         scratch = Path(td)
         # Copy baseline python sources from the gnosis checkout.
         for py in GNOSIS_ROOT.glob("*.py"):
             shutil.copy2(py, scratch / py.name)
-        # Overlay candidate's target files (if provided; None tests unmodified baseline).
-        if candidate_dir is not None:
-            for rel in task["target_files"]:
-                src = candidate_dir / rel
-                if not src.exists():
-                    raise HarnessError("candidate_dir", f"candidate missing {src}")
-                shutil.copy2(src, scratch / rel)
+        # Overlay the sealed target files, not a second read of the directory.
+        for rel, sealed_text in sealed_files.items():
+            (scratch / rel).write_bytes(sealed_text.encode("utf-8"))
         # Write the verified bytes; do not re-read the oracle file.
         oracle_dst = scratch / Path(task["oracle"]).name
         oracle_dst.write_bytes(oracle_bytes)
@@ -486,6 +552,10 @@ def run_mechanical_oracle(
     timeout: float | None = DEFAULT_ORACLE_TIMEOUT,
 ) -> dict:
     """Run the pinned oracle on a candidate and report one of three outcomes.
+
+    `target_cid` must be a Step B node written by `record_submission` for
+    `task_id`. The oracle runs the files sealed in that node; `candidate_dir`,
+    when given, must hold exactly those files and is only cross-checked.
 
     `outcome` is `pass` or `fail` only when the pinned oracle ran to completion
     and the wrapper returned an evaluation receipt; then `verdict` equals

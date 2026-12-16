@@ -75,10 +75,28 @@ if rest[:2] == ["dag", "create"]:
         sys.stderr.write("stub ket: dag create needs --content-file and no positional content\n")
         sys.exit(2)
     content = Path(flags["--content-file"]).read_bytes()
-    node = hashlib.sha256(content + flags.get("--parent", "").encode()).hexdigest()
+    output = hashlib.sha256(content).hexdigest()
+    (home / "cas" / output).write_bytes(content)
+    node = hashlib.sha256((output + flags.get("--parent", "") + flags.get("--agent", "")).encode()).hexdigest()
     with (home / "nodes.jsonl").open("a") as fh:
-        fh.write(json.dumps({"node_cid": node, "content": content.decode("utf-8")}) + "\n")
+        fh.write(json.dumps({"node_cid": node, "output_cid": output, "content": content.decode("utf-8")}) + "\n")
     print(json.dumps({"node_cid": node}))
+    sys.exit(0)
+if rest[:2] == ["dag", "show"] and len(rest) == 3:
+    nodes = home / "nodes.jsonl"
+    for line in nodes.read_text().splitlines() if nodes.exists() else []:
+        rec = json.loads(line)
+        if rec["node_cid"] == rest[2]:
+            print(json.dumps({"kind": "code", "output_cid": rec["output_cid"]}))
+            sys.exit(0)
+    sys.stderr.write(f"Error: node not found: {rest[2]}\n")
+    sys.exit(1)
+if rest[:1] == ["get"] and len(rest) == 2:
+    blob = home / "cas" / rest[1]
+    if not blob.is_file():
+        sys.stderr.write(f"Error: CAS error: Content not found: {rest[1]}\n")
+        sys.exit(1)
+    sys.stdout.buffer.write(blob.read_bytes())
     sys.exit(0)
 sys.stderr.write(f"stub ket: unsupported {rest}\n")
 sys.exit(2)
@@ -266,6 +284,13 @@ class MechanicalOutcomeTest(unittest.TestCase):
         for mode in ("reference", "buggy"):
             fixtures.materialize_fixture(ROOT, "G4", mode, self.tmp / f"G4_{mode}")
         self.manifest = runner.cmd_init(str(self.ket), self.ket_home)
+        self.submissions = {
+            mode: runner.record_submission(
+                str(self.ket), self.ket_home, "G4", f"agent-{mode}", "step a", self.tmp / f"G4_{mode}", "step c"
+            )
+            for mode in ("reference", "buggy")
+        }
+        self.targets = {mode: sub["node_b"] for mode, sub in self.submissions.items()}
         self._env = mock.patch.dict(os.environ, {"EXP_B_STUB_MARKER": str(self.marker)})
         self._env.start()
         self.addCleanup(self._env.stop)
@@ -276,7 +301,7 @@ class MechanicalOutcomeTest(unittest.TestCase):
             "exec_eval_script": self.wrapper,
             "ket_home": self.ket_home,
             "task_id": "G4",
-            "target_cid": f"target-{mode}",
+            "target_cid": self.targets[mode],
             "candidate_dir": self.tmp / f"G4_{mode}",
         }
         args.update(kwargs)
@@ -343,6 +368,46 @@ class MechanicalOutcomeTest(unittest.TestCase):
         self.assertFalse(self.marker.exists())
         self.assertEqual(self.recorded_evals(), [])
 
+    def test_candidate_dir_of_another_submission_is_refused(self):
+        # Round-2 finding: the reference was submitted, the mutant's directory was
+        # given to run-mechanical, and `fail` was recorded against the reference.
+        out = self.run_g4("reference", candidate_dir=self.tmp / "G4_buggy")
+        self.assert_harness_error(out, "candidate_mismatch")
+        # And the reverse, which recorded `pass` for the mutant.
+        out = self.run_g4("buggy", candidate_dir=self.tmp / "G4_reference")
+        self.assert_harness_error(out, "candidate_mismatch")
+        self.assertFalse(self.marker.exists(), "the oracle must not run on a mismatched directory")
+        self.assertEqual(self.recorded_evals(), [])
+
+    def test_candidate_dir_edited_after_submission_is_refused(self):
+        target_file = self.tmp / "G4_reference" / "units.py"
+        target_file.write_text(target_file.read_text(encoding="utf-8") + "\n# edited later\n", encoding="utf-8")
+        out = self.run_g4("reference")
+        self.assert_harness_error(out, "candidate_mismatch")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.recorded_evals(), [])
+
+    def test_matching_candidate_dir_runs_the_sealed_files(self):
+        out = self.run_g4("buggy")
+        self.assertEqual(out["outcome"], "fail", out)
+        # With no directory to cross-check, the sealed files alone are run.
+        out = self.run_g4("reference", candidate_dir=None)
+        self.assertEqual(out["outcome"], "pass", out)
+        self.assertEqual([e["--target"] for e in self.recorded_evals()], [self.targets["buggy"], self.targets["reference"]])
+
+    def test_target_must_be_a_submission_for_the_task(self):
+        # Step A node: not a submission payload.
+        out = self.run_g4("reference", target_cid=self.submissions["reference"]["node_a"])
+        self.assert_harness_error(out, "target")
+        # Unknown node.
+        out = self.run_g4("reference", target_cid="0" * 64)
+        self.assert_harness_error(out, "target")
+        # A G4 submission offered as the target of a G5 run.
+        out = self.run_g4("reference", task_id="G5")
+        self.assert_harness_error(out, "target")
+        self.assertFalse(self.marker.exists())
+        self.assertEqual(self.recorded_evals(), [])
+
     def test_missing_candidate_file_is_a_harness_error(self):
         out = self.run_g4("reference", candidate_dir=self.tmp / "empty-dir")
         self.assert_harness_error(out, "candidate_dir")
@@ -361,13 +426,12 @@ class MechanicalOutcomeTest(unittest.TestCase):
         evals = self.recorded_evals()
         self.assertEqual(len(evals), 1)  # the wrapper wrote `fail` before the runner could tell
         self.assertEqual(out["harness_error"]["eval_cid"], evals[0]["eval_cid"])
+        target = self.targets["reference"]
         nodes = {
-            "target-reference": _node(
-                "target-reference", [_eval("mechanical", "fail", evals[0]["eval_cid"])], "out", "failed"
-            ),
+            target: _node(target, [_eval("mechanical", "fail", evals[0]["eval_cid"])], "out", "failed"),
             "c": _node("c", [], "out"),
         }
-        subs = [{"task_id": "G4", "agent": "a", "node_b": "target-reference", "node_c": "c"}]
+        subs = [{"task_id": "G4", "agent": "a", "node_b": target, "node_c": "c"}]
         sb = runner.score_submissions(subs, nodes, nodes, runner.load_harness_errors(self.ket_home))
         self.assertEqual(sb["rows"][0]["mechanical"], "harness_error")
         self.assertEqual(sb["cascade_caught_count"], 0)
@@ -386,7 +450,8 @@ class MechanicalOutcomeTest(unittest.TestCase):
         cmd = [
             sys.executable, str(EXP_DIR / "runner.py"), "run-mechanical",
             "--ket", str(self.ket), "--exec-eval", str(self.wrapper), "--ket-home", str(self.ket_home),
-            "--task", "G4", "--target", "target-reference", "--candidate-dir", str(self.tmp / "G4_reference"),
+            "--task", "G4", "--target", self.targets["reference"],
+            "--candidate-dir", str(self.tmp / "G4_reference"),
         ]  # fmt: skip
         env = {**os.environ, "EXP_B_STUB_WRAPPER": "crash"}
         res = subprocess.run(cmd, capture_output=True, text=True, env=env)
@@ -407,7 +472,7 @@ class MechanicalOutcomeTest(unittest.TestCase):
             candidate_dir=self.tmp / "G4_reference",
             step_c_text="--kind is not parsed as a flag either",
         )
-        nodes = [json.loads(line) for line in (self.ket_home / "nodes.jsonl").read_text().splitlines()]
+        nodes = [json.loads(line) for line in (self.ket_home / "nodes.jsonl").read_text().splitlines()][-3:]
         self.assertEqual([n["node_cid"] for n in nodes], [rec["node_a"], rec["node_b"], rec["node_c"]])
         self.assertEqual(nodes[0]["content"], "- a step A answer that starts like an option")
         self.assertEqual(nodes[2]["content"], "--kind is not parsed as a flag either")
@@ -436,13 +501,44 @@ class ModifiedOracleTest(unittest.TestCase):
         self.marker = self.tmp / "wrapper-invoked.json"
         fixtures.materialize_fixture(ROOT, "G4", "buggy", self.tmp / "G4_buggy")
 
-    def test_oracle_replaced_after_init_is_refused(self):
+    def submit_and_run(self, tamper):
         runner.cmd_init(str(self.ket), self.ket_home)
-        (self.exp_dir / "oracles" / "oracle_g4.py").write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
+        sub = runner.record_submission(
+            str(self.ket), self.ket_home, "G4", "agent", "step a", self.tmp / "G4_buggy", "step c"
+        )
+        tamper()
         with mock.patch.dict(os.environ, {"EXP_B_STUB_MARKER": str(self.marker), "EXP_B_STUB_WRAPPER": "ok"}):
-            out = runner.run_mechanical_oracle(
-                str(self.ket), self.wrapper, self.ket_home, "G4", "target-buggy", self.tmp / "G4_buggy"
+            return runner.run_mechanical_oracle(
+                str(self.ket), self.wrapper, self.ket_home, "G4", sub["node_b"], self.tmp / "G4_buggy"
             )
+
+    def test_untampered_copy_gives_a_verdict(self):
+        out = self.submit_and_run(lambda: None)
+        self.assertEqual(out["outcome"], "fail", out)
+
+    def test_tasks_json_changed_after_init_is_refused(self):
+        def tamper():
+            path = self.exp_dir / "tasks.json"
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            doc["tasks"][3]["step_b_prompt"] += " Edited after init."
+            path.write_text(json.dumps(doc), encoding="utf-8")
+
+        out = self.submit_and_run(tamper)
+        self.assertEqual(out["outcome"], "harness_error", out)
+        self.assertEqual(out["harness_error"]["stage"], "store")
+        self.assertFalse(self.marker.exists())
+        self.assertFalse((self.ket_home / "evals.jsonl").exists())
+        with self.assertRaises(runner.HarnessError):
+            runner.record_submission(
+                str(self.ket), self.ket_home, "G4", "agent", "step a", self.tmp / "G4_buggy", "step c"
+            )
+
+    def test_oracle_replaced_after_init_is_refused(self):
+        out = self.submit_and_run(
+            lambda: (self.exp_dir / "oracles" / "oracle_g4.py").write_text(
+                "import sys\nsys.exit(0)\n", encoding="utf-8"
+            )
+        )
         self.assertEqual(out["outcome"], "harness_error", out)
         self.assertIsNone(out["verdict"])
         self.assertEqual(out["harness_error"]["stage"], "oracle_pin")
