@@ -8,6 +8,7 @@ pinned oracles and the rehearsal fixtures are used unchanged.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import importlib.util
 import json
@@ -156,6 +157,39 @@ class OraclePinTest(unittest.TestCase):
         del task["oracle_sha256"]
         with self.assertRaises(runner.HarnessError):
             runner.read_pinned_oracle(task)
+
+
+class TaskStatementDisclosureTest(unittest.TestCase):
+    """The G3 oracle may only use interface names that the G3 task statement gives."""
+
+    DEFAULT_KINDS = {"measurement", "ratio", "polynomial", "boolean", "quantity"}
+
+    def test_g3_statement_names_everything_the_oracle_calls(self):
+        task = runner.get_task(runner.load_tasks(), "G3")
+        tree = ast.parse((EXP_DIR / task["oracle"]).read_text(encoding="utf-8"))
+
+        record_keys, ingest_names = set(), set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                keys = {k.value: v for k, v in zip(node.keys, node.values) if isinstance(k, ast.Constant)}
+                kind = keys.get("kind")
+                if isinstance(kind, ast.Constant) and kind.value in self.DEFAULT_KINDS:
+                    record_keys.update(keys)
+            if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == "I":
+                ingest_names.add(node.attr)
+
+        self.assertEqual(
+            record_keys, {"source", "kind", "subject", "value", "encoding", "grounds", "unit", "nvars", "expr"}
+        )
+        self.assertEqual(ingest_names, {"ingest", "map_shard", "reduce_and_audit", "Sealed", "register_adapter"})
+        for prompt_key in ("step_a_prompt", "step_b_prompt"):
+            prompt = task[prompt_key]
+            for key in record_keys:
+                self.assertIn(f"'{key}'", prompt, f"{prompt_key} does not disclose record key {key!r}")
+            for name in ingest_names:
+                self.assertIn(name, prompt, f"{prompt_key} does not disclose ingest.{name}")
+            self.assertIn("register_adapter(kind, fn)", prompt)
+            self.assertIn("Sealed(cid, subject, content, grounds, invariant=None)", prompt)
 
 
 class ScoreTest(unittest.TestCase):
