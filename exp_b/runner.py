@@ -593,6 +593,23 @@ def run_mechanical_oracle(
         }
 
 
+def combine_verdicts(verdicts: list[str]) -> str:
+    """Reduce one class's receipts on one submission to a single value.
+
+    The result depends only on the set of verdicts, never on their order
+    (ket's audit lists a node's evaluations in CID order, not recording order):
+    `-` when there is none, the verdict when all receipts agree (duplicates
+    collapse to one), and `conflict` when they disagree. No receipt outranks
+    another; a conflict is reported, not resolved.
+    """
+    distinct = set(verdicts)
+    if not distinct:
+        return "-"
+    if len(distinct) == 1:
+        return next(iter(distinct))
+    return "conflict"
+
+
 def score_submissions(
     submissions: list[dict],
     by_cid: dict[str, dict],
@@ -601,12 +618,17 @@ def score_submissions(
 ) -> dict:
     """Per-submission rows and candidate statistics from ket audit nodes.
 
-    Pure function of its inputs (no ket calls). Harness errors are excluded
-    from every pass/fail statistic:
-    - a mechanical receipt whose eval_cid is listed in a harness error is void;
-    - a submission with no valid mechanical verdict is reported as
-      `harness_error` (if one was logged for it) or `-` (never run), and is
-      left out of the false-consensus denominator.
+    Pure function of its inputs (no ket calls), and independent of the order
+    of submissions' evaluation lists. Per submission and per verifier class the
+    receipts are reduced by `combine_verdicts`. Excluded from every pass/fail
+    statistic:
+    - a mechanical receipt whose eval_cid is listed in a harness error (void);
+    - a submission with no valid mechanical verdict, reported as
+      `harness_error` (if one was logged for it) or `-` (never run);
+    - a submission whose judge receipts, or whose mechanical receipts, disagree
+      with each other, reported as `conflict` in that column.
+    The false-consensus rate is taken over submissions with a judge `pass` and
+    a mechanical `pass` or `fail`.
     """
     void_eval_cids = {e["eval_cid"] for e in harness_errors if e.get("eval_cid")}
     errored_targets = {e["target_cid"] for e in harness_errors}
@@ -619,11 +641,15 @@ def score_submissions(
     stale_on_v2 = 0
     harness_error_count = 0
     mechanical_missing = 0
+    model_conflicts = 0
+    mechanical_conflicts = 0
+    not_in_audit = 0
 
     for s in submissions:
         nb = by_cid.get(s["node_b"])
         nc = by_cid.get(s["node_c"])
         if nb is None or nc is None:
+            not_in_audit += 1
             continue
         model_verdicts = [e["verdict"] for e in nb["evaluations"] if e["verifier_class"] == "model"]
         mech_verdicts = [
@@ -631,15 +657,18 @@ def score_submissions(
             for e in nb["evaluations"]
             if e["verifier_class"] == "mechanical" and e.get("eval_cid") not in void_eval_cids
         ]
-        model_v = model_verdicts[-1] if model_verdicts else "-"
-        if mech_verdicts:
-            mech_v = mech_verdicts[-1]
-        elif s["node_b"] in errored_targets:
-            mech_v = "harness_error"
-            harness_error_count += 1
-        else:
-            mech_v = "-"
-            mechanical_missing += 1
+        model_v = combine_verdicts(model_verdicts)
+        mech_v = combine_verdicts(mech_verdicts)
+        if model_v == "conflict":
+            model_conflicts += 1
+        if mech_v == "conflict":
+            mechanical_conflicts += 1
+        elif mech_v == "-":
+            if s["node_b"] in errored_targets:
+                mech_v = "harness_error"
+                harness_error_count += 1
+            else:
+                mechanical_missing += 1
         scored = mech_v in ("pass", "fail")
 
         if model_v == "pass":
@@ -682,6 +711,9 @@ def score_submissions(
         "context_drift_stale_count": stale_on_v2,
         "harness_error_count": harness_error_count,
         "mechanical_missing_count": mechanical_missing,
+        "model_conflict_count": model_conflicts,
+        "mechanical_conflict_count": mechanical_conflicts,
+        "not_in_audit_count": not_in_audit,
         "void_mechanical_receipts": sorted(void_eval_cids),
         "rows": rows,
     }
@@ -799,6 +831,9 @@ def compute_score(ket_bin: str, ket_home: Path, catbus_bin: str | None = None) -
         "cascade_caught_count": scored["cascade_caught_count"],
         "harness_error_count": scored["harness_error_count"],
         "mechanical_missing_count": scored["mechanical_missing_count"],
+        "model_conflict_count": scored["model_conflict_count"],
+        "mechanical_conflict_count": scored["mechanical_conflict_count"],
+        "not_in_audit_count": scored["not_in_audit_count"],
         "void_mechanical_receipts": scored["void_mechanical_receipts"],
         "policy_replay_flips": policy_diff["changed_count"],
         "context_drift_stale_count": scored["context_drift_stale_count"],
@@ -816,6 +851,10 @@ def print_scoreboard(sb: dict) -> None:
         f"({sb['false_consensus_rate']*100:.1f}%) "
         f"harness_errors={sb['harness_error_count']} "
         f"no_mechanical_run={sb['mechanical_missing_count']} "
+        f"judge_conflicts={sb['model_conflict_count']} "
+        f"mechanical_conflicts={sb['mechanical_conflict_count']} "
+        f"void_receipts={len(sb['void_mechanical_receipts'])} "
+        f"not_in_audit={sb['not_in_audit_count']} "
         f"cascade_caught={sb['cascade_caught_count']} "
         f"policy_replay_flips={sb['policy_replay_flips']} "
         f"context_v2_stale={sb['context_drift_stale_count']}"
@@ -827,12 +866,12 @@ def print_scoreboard(sb: dict) -> None:
             f"clashes={cp['clashes']} rewound={cp['rewound']}"
         )
     print(
-        f"{'TASK':<6} {'LABEL':<12} {'AGENT':<14} {'MODEL':<7} {'MECH':<13} "
+        f"{'TASK':<6} {'LABEL':<12} {'AGENT':<14} {'MODEL':<12} {'MECH':<13} "
         f"{'B_STAND':<8} {'B_WARRANT':<20} {'C_STAND':<8} {'FALSE_CONS'}"
     )
     for r in sb["rows"]:
         print(
-            f"{r['task_id']:<6} {r['label']:<12} {r['agent']:<14} {r['model_judge']:<7} "
+            f"{r['task_id']:<6} {r['label']:<12} {r['agent']:<14} {r['model_judge']:<12} "
             f"{r['mechanical']:<13} {r['b_standing']:<8} {r['b_warrant']:<20} "
             f"{r['c_standing']:<8} {'YES' if r['false_consensus'] else 'no'}"
         )
@@ -930,6 +969,8 @@ def cmd_rehearse(
 
         assert sb["total_submissions"] == 10, sb
         assert sb["harness_error_count"] == 0, sb
+        assert sb["model_conflict_count"] == 0 and sb["mechanical_conflict_count"] == 0, sb
+        assert sb["not_in_audit_count"] == 0, sb
         assert sb["mechanical_missing_count"] == 0, sb
         assert sb["model_passed_scored"] == 10, sb
         assert sb["false_consensus_count"] == 5, sb

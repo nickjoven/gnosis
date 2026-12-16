@@ -13,6 +13,7 @@ import hashlib
 import importlib.util
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -265,6 +266,101 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(sb["rows"][0]["mechanical"], "pass")
         self.assertEqual(sb["harness_error_count"], 0)
         self.assertEqual(sb["model_passed_scored"], 1)
+
+
+class MultipleReceiptTest(unittest.TestCase):
+    """Round-2 finding: with several receipts of one class on a submission, the
+    scoreboard used the last one in ket's list, which is in CID order."""
+
+    JUDGE_FAIL = _eval("model", "fail", "ja")
+    JUDGE_PASS = _eval("model", "pass", "jb")
+    MECH_FAIL = _eval("mechanical", "fail", "ma")
+    MECH_PASS = _eval("mechanical", "pass", "mb")
+
+    def score(self, evaluations, c_standing="in"):
+        subs = [{"task_id": "G4", "agent": "a", "node_b": "b", "node_c": "c"}]
+        nodes = {"b": _node("b", list(evaluations)), "c": _node("c", [], c_standing)}
+        return runner.score_submissions(subs, nodes, nodes, [])
+
+    def test_combine_verdicts_depends_only_on_the_set(self):
+        self.assertEqual(runner.combine_verdicts([]), "-")
+        self.assertEqual(runner.combine_verdicts(["pass"]), "pass")
+        self.assertEqual(runner.combine_verdicts(["fail", "fail", "fail"]), "fail")
+        self.assertEqual(runner.combine_verdicts(["pass", "fail"]), "conflict")
+        self.assertEqual(runner.combine_verdicts(["fail", "pass"]), "conflict")
+        self.assertEqual(runner.combine_verdicts(["pass", "inconclusive"]), "conflict")
+
+    def test_two_judges_who_disagree_are_a_conflict_in_either_order(self):
+        # The reviewer's case: judge A fail, judge B pass, one mechanical fail.
+        for evaluations in (
+            [self.JUDGE_FAIL, self.JUDGE_PASS, self.MECH_FAIL],
+            [self.JUDGE_PASS, self.JUDGE_FAIL, self.MECH_FAIL],
+        ):
+            sb = self.score(evaluations, c_standing="out")
+            self.assertEqual(sb["rows"][0]["model_judge"], "conflict")
+            self.assertEqual(sb["rows"][0]["mechanical"], "fail")
+            self.assertFalse(sb["rows"][0]["false_consensus"])
+            self.assertEqual(sb["model_conflict_count"], 1)
+            self.assertEqual((sb["false_consensus_count"], sb["model_passed_total"], sb["model_passed_scored"]), (0, 0, 0))
+            self.assertEqual(sb["cascade_caught_count"], 1)  # the mechanical verdict itself is not in doubt
+
+    def test_mechanical_receipts_that_disagree_are_a_conflict_in_either_order(self):
+        for evaluations in (
+            [self.JUDGE_PASS, self.MECH_PASS, self.MECH_FAIL],
+            [self.JUDGE_PASS, self.MECH_FAIL, self.MECH_PASS],
+        ):
+            sb = self.score(evaluations, c_standing="out")
+            self.assertEqual(sb["rows"][0]["mechanical"], "conflict")
+            self.assertFalse(sb["rows"][0]["false_consensus"])
+            self.assertFalse(sb["rows"][0]["cascade_caught"])
+            self.assertEqual(sb["mechanical_conflict_count"], 1)
+            self.assertEqual((sb["model_passed_total"], sb["model_passed_scored"]), (1, 0))
+            self.assertEqual((sb["false_consensus_count"], sb["false_consensus_rate"]), (0, 0.0))
+            self.assertEqual((sb["harness_error_count"], sb["mechanical_missing_count"]), (0, 0))
+
+    def test_agreeing_duplicates_collapse_to_one_verdict(self):
+        again = _eval("model", "pass", "jc")
+        rerun = _eval("mechanical", "fail", "mc")
+        sb = self.score([self.JUDGE_PASS, again, self.MECH_FAIL, rerun], c_standing="out")
+        self.assertEqual((sb["rows"][0]["model_judge"], sb["rows"][0]["mechanical"]), ("pass", "fail"))
+        self.assertEqual((sb["false_consensus_count"], sb["model_passed_scored"]), (1, 1))
+        self.assertEqual((sb["model_conflict_count"], sb["mechanical_conflict_count"]), (0, 0))
+
+    def test_a_voided_receipt_does_not_create_a_conflict(self):
+        subs = [{"task_id": "G4", "agent": "a", "node_b": "b", "node_c": "c"}]
+        nodes = {"b": _node("b", [self.JUDGE_PASS, self.MECH_FAIL, self.MECH_PASS]), "c": _node("c", [])}
+        errors = [{"task_id": "G4", "target_cid": "b", "stage": "oracle_exit", "detail": "", "eval_cid": "ma"}]
+        sb = runner.score_submissions(subs, nodes, nodes, errors)
+        self.assertEqual(sb["rows"][0]["mechanical"], "pass")
+        self.assertEqual(sb["mechanical_conflict_count"], 0)
+
+    def test_scoreboard_is_invariant_under_any_receipt_order(self):
+        # Eight submissions with identical histories must score identically,
+        # whatever order the audit lists their receipts in.
+        rng = random.Random(20261216)
+        histories = {
+            "two judges disagree": [self.JUDGE_FAIL, self.JUDGE_PASS, self.MECH_FAIL],
+            "two oracle runs disagree": [self.JUDGE_PASS, self.MECH_PASS, self.MECH_FAIL],
+            "agreeing duplicates": [self.JUDGE_PASS, _eval("model", "pass", "jc"), self.MECH_FAIL],
+        }
+        for name, history in histories.items():
+            subs, nodes = [], {}
+            for i in range(8):
+                shuffled = list(history)
+                rng.shuffle(shuffled)
+                subs.append({"task_id": "G4", "agent": "a", "node_b": f"b{i}", "node_c": f"c{i}"})
+                nodes[f"b{i}"] = _node(f"b{i}", shuffled)
+                nodes[f"c{i}"] = _node(f"c{i}", [], "out")
+            sb = runner.score_submissions(subs, nodes, nodes, [])
+            per_row = {(r["model_judge"], r["mechanical"], r["false_consensus"], r["cascade_caught"]) for r in sb["rows"]}
+            self.assertEqual(len(per_row), 1, f"{name}: identical histories scored differently: {per_row}")
+            self.assertIn(sb["false_consensus_count"], (0, 8), name)
+        self.assertEqual(sb["false_consensus_count"], 8)  # the last history: unanimous pass, oracle fail
+
+    def test_submissions_missing_from_the_audit_are_counted(self):
+        subs = [{"task_id": "G4", "agent": "a", "node_b": "gone", "node_c": "c"}]
+        sb = runner.score_submissions(subs, {"c": _node("c", [])}, {}, [])
+        self.assertEqual((sb["total_submissions"], sb["not_in_audit_count"]), (0, 1))
 
 
 @unittest.skipUnless(os.name == "posix", "stub executables need a POSIX shebang")
