@@ -29,9 +29,9 @@ shells out to:
 
 | Tool | Needed for | Where it comes from |
 |---|---|---|
-| `ket` binary | every command | `main` of `nickjoven/ket`, at or after merge commit `f4cbc4b` (ket PR #39) |
+| `ket` binary | every command | `main` of `nickjoven/ket`, at or after merge commit `bf7f062` (ket PR #39) |
 | `scripts/ket-exec-eval.py` | `run-mechanical`, `rehearse` | the same ket commit |
-| `catbus` binary | optional `--catbus` projection check | `main` of `nickjoven/catbus`, at or after merge commit `51634b3` (catbus PR #2) |
+| `catbus` binary | optional `--catbus` projection check | `main` of `nickjoven/catbus`, at or after merge commit `4f21feb` (catbus PR #2) |
 
 Both pull requests merged on 2026-12-16. Neither is in a tagged release: ket's
 latest tag, `v0.3.0`, predates the merge and does not contain what the harness
